@@ -11,6 +11,11 @@ Running on **`play.xpfarm.org`** (Java and Bedrock, via Geyser + Floodgate).
 The furnace needs both a **redstone signal** and **redstone dust**. The signal is
 the on/off switch; the dust is the fuel. Neither alone will run it.
 
+A stalled furnace (no signal, no fuel, no recipe, or a full output slot) goes to sleep
+and costs nothing per tick. It wakes when someone opens it or a redstone signal next to
+it changes, and every furnace is rechecked once a second, so a signal source that fires
+no redstone event (a redstone block placed beside it, say) starts it within a second.
+
 | You put in | You get |
 |---|---|
 | 5× the same metal item | 3 ingots of that metal |

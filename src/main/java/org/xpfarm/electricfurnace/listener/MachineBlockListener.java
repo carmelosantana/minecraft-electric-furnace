@@ -294,6 +294,8 @@ public final class MachineBlockListener implements Listener {
 
         boolean powered = block.getBlockPower() > 0;
         FurnaceGui.open(player, block, configSupplier.get(), powered, store.get(block));
+        // A viewed machine stays awake in the ticker; opening it is what wakes it.
+        store.wake(block);
     }
 
     /**

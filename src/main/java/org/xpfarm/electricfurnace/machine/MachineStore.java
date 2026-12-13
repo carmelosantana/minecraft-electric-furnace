@@ -27,6 +27,7 @@ import org.bukkit.plugin.Plugin;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -148,6 +149,13 @@ public final class MachineStore implements Listener {
      */
     private final Map<Block, MachineState> live = new ConcurrentHashMap<>();
 
+    /** Cached read-only views, so the per-tick idle check allocates nothing. */
+    private final Map<Block, MachineState> liveView = Collections.unmodifiableMap(live);
+    private final Set<Block> liveBlocksView = Collections.unmodifiableSet(live.keySet());
+
+    /** Which live machines the ticker visits; see {@link ActiveMachines}. */
+    private final ActiveMachines<Block> active = new ActiveMachines<>(ActiveMachines.DEFAULT_RECONCILE_EVERY_TICKS);
+
     public MachineStore(Plugin plugin, MachineRegistry machines) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.machines = Objects.requireNonNull(machines, "machines");
@@ -161,7 +169,36 @@ public final class MachineStore implements Listener {
      */
     public MachineState get(Block block) {
         Objects.requireNonNull(block, "block");
-        return live.computeIfAbsent(block, this::hydrate);
+        MachineState existing = live.get(block);
+        if (existing != null) {
+            return existing;
+        }
+        MachineState state = live.computeIfAbsent(block, this::hydrate);
+        // A machine entering memory (chunk load, plugin enable, first touch) may be
+        // mid-run: tick it next pass rather than waiting for reconciliation.
+        active.wake(block);
+        return state;
+    }
+
+    /**
+     * Wakes a machine for the ticker: its inputs, viewers, or redstone power may have
+     * changed. Cheap and safe to call for any block; a non-live block is ignored by the
+     * ticker.
+     */
+    public void wake(Block block) {
+        if (block != null) {
+            active.wake(block);
+        }
+    }
+
+    /** The ticker's active-machine scheduler. */
+    ActiveMachines<Block> active() {
+        return active;
+    }
+
+    /** A read-only view of every live machine's block; allocation-free. */
+    Set<Block> liveBlocks() {
+        return liveBlocksView;
     }
 
     private MachineState hydrate(Block block) {
@@ -298,6 +335,7 @@ public final class MachineStore implements Listener {
     public void forget(Block block) {
         Objects.requireNonNull(block, "block");
         live.remove(block);
+        active.sleep(block);
         if (!(block.getState() instanceof TileState tile)) {
             return;
         }
@@ -312,7 +350,7 @@ public final class MachineStore implements Listener {
 
     /** An unmodifiable view of every currently live machine, for the ticker. */
     public Map<Block, MachineState> liveStates() {
-        return Collections.unmodifiableMap(live);
+        return liveView;
     }
 
     /**
@@ -402,6 +440,7 @@ public final class MachineStore implements Listener {
             } finally {
                 if (evictable(block)) {
                     live.remove(block);
+                    active.sleep(block);
                 }
             }
         }

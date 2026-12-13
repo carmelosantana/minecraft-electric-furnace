@@ -46,7 +46,11 @@ import java.util.function.Supplier;
  * <h2>The Bukkit-facing runner</h2>
  *
  * <p>An instance owns exactly one {@link BukkitTask}, started by {@link #start()} and
- * running every tick. Each pass iterates {@link MachineStore#liveStates()}, never
+ * running every tick. Each pass visits only the machines {@link ActiveMachines} says are
+ * due: awake ones (advancing, viewed, or just woken by a GUI open, redstone change, or
+ * chunk load) every tick, and every live machine on a once-a-second reconciliation pass.
+ * With no live machines, or nothing awake, a pass returns before allocating anything.
+ * The working set is drawn from {@link MachineStore#liveStates()}, never
  * {@code MachineRegistry.machinesIn}, which would mean a chunk-PDC read every tick for
  * every loaded chunk. That is correct because {@code MachineStore} hydrates every
  * registered machine in a chunk as the chunk loads (and every already-resident chunk at
@@ -217,38 +221,55 @@ public final class MachineTicker {
     // =================================================================================
 
     private void run() {
+        // Idle fast path: with no live machines, or nothing awake outside a
+        // reconciliation tick, due() returns the shared empty list without allocating,
+        // and this pass costs a counter increment. See ActiveMachines.
+        ActiveMachines<Block> active = store.active();
+        List<Block> due = active.due(store.liveBlocks());
+        if (due.isEmpty()) {
+            return;
+        }
+
         EfConfig config = configSupplier.get();
         AlloyRegistry alloys = alloysSupplier.get();
+        Map<Block, MachineState> live = store.liveStates();
 
         try {
-            // One online-player scan for the whole pass, not one (or two) per machine.
-            // Near-always empty; a machine not in it simply has no GUI to keep in sync.
-            Map<Block, Inventory> openGuis = FurnaceGui.openInventoriesByBlock();
-
-            // Snapshot the entries before iterating. liveStates() is an unmodifiable
-            // *view* over MachineStore's live map, not a copy, so a concurrent
-            // structural change to it (onChunkUnload can run off the main thread on
-            // Paper) would throw ConcurrentModificationException out of the iterator
-            // itself -- outside the per-machine try/catch below -- aborting the pass for
-            // every machine after that point. That is how items get destroyed: some
-            // machines this tick, none the next.
-            List<Map.Entry<Block, MachineState>> snapshot = new ArrayList<>(store.liveStates().entrySet());
-            for (Map.Entry<Block, MachineState> entry : snapshot) {
-                Block block = entry.getKey();
+            // due() is already a snapshot (List.copyOf), so a concurrent structural
+            // change to the live map (onChunkUnload can run off the main thread on
+            // Paper) cannot throw ConcurrentModificationException out of this loop --
+            // outside the per-machine try/catch below -- aborting the pass for every
+            // machine after that point. That is how items get destroyed.
+            for (Block block : due) {
+                MachineState state = live.get(block);
+                if (state == null) {
+                    active.sleep(block);
+                    continue;
+                }
                 try {
-                    tickOne(block, entry.getValue(), config, alloys, openGuis.get(block));
+                    // The machine's own inventory knows its viewers: no online-player
+                    // scan. Empty for almost every machine on almost every tick.
+                    Inventory inventory = state.getInventory();
+                    boolean viewed = !inventory.getViewers().isEmpty();
+                    Outcome outcome = tickOne(block, state, config, alloys, viewed ? inventory : null);
+                    if (ActiveMachines.staysAwake(outcome, viewed)) {
+                        active.wake(block);
+                    } else {
+                        active.sleep(block);
+                    }
                 } catch (Throwable t) {
                     // Never let one corrupt/unlucky machine abort the pass for the rest of
                     // the server's machines -- a mid-pass throw here is swallowed by the
                     // scheduler with no further handling of its own, which is exactly how
-                    // items get destroyed partway through a batch operation.
+                    // items get destroyed partway through a batch operation. It sleeps
+                    // until the next reconciliation pass rather than failing every tick.
+                    active.sleep(block);
                     plugin.getLogger().warning("ElectricFurnace: failed to tick machine at " + describe(block)
                             + " (" + t.getClass().getName() + ": " + t.getMessage() + "); skipping it this tick.");
                 }
             }
         } catch (Throwable t) {
-            // Backstop over the snapshot step and the loop machinery itself, not just
-            // each machine's tick -- belt-and-braces alongside the snapshot above, so
+            // Backstop over the loop machinery itself, not just each machine's tick, so
             // even a failure this class did not anticipate degrades to "skip the rest
             // of this tick" rather than escaping into the scheduler.
             plugin.getLogger().warning("ElectricFurnace: machine ticker pass failed ("
@@ -256,12 +277,13 @@ public final class MachineTicker {
         }
     }
 
-    private void tickOne(Block block, MachineState state, EfConfig config, AlloyRegistry alloys,
+    /** Ticks one machine; returns {@code null} when it was skipped (chunk not loaded). */
+    private Outcome tickOne(Block block, MachineState state, EfConfig config, AlloyRegistry alloys,
             Inventory openGui) {
         if (!isChunkLoaded(block)) {
             // Never force-load a chunk to tick a machine in it -- see MachineEffects's
             // identical discipline. It is ticked again once its chunk is loaded.
-            return;
+            return null;
         }
         boolean powered = block.getBlockPower() > 0;
         boolean requireSignal = config.machine().requireRedstoneSignal();
@@ -308,6 +330,7 @@ public final class MachineTicker {
             FurnaceGui.refreshIndicator(openGui, config, powered, !state.isIdle(),
                     state.progressTicks(), config.machine().smeltTicks());
         }
+        return stepResult.outcome();
     }
 
     /**

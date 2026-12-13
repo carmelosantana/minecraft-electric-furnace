@@ -88,6 +88,8 @@ public final class RedstoneListener implements Listener {
                 continue;
             }
 
+            // Its power changed: a machine asleep on STALLED_NO_POWER must re-check.
+            store.wake(machine);
             boolean powered = poweredAfterChange(event.getNewCurrent(), machine.getBlockPower());
 
             if (config.machine().statusBulbEnabled()) {
